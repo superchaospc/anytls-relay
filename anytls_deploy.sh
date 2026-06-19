@@ -30,6 +30,7 @@ UFW_BIN="${UFW_BIN:-ufw}"
 FIREWALL_CMD_BIN="${FIREWALL_CMD_BIN:-firewall-cmd}"
 NFT_BIN="${NFT_BIN:-nft}"
 IPTABLES_BIN="${IPTABLES_BIN:-iptables}"
+QRENCODE_BIN="${QRENCODE_BIN:-qrencode}"
 
 validate_domain() {
   python3 - "$1" <<'PY'
@@ -699,6 +700,79 @@ PY
       del) revoke_firewall_port "$port" ;;
     esac
   done <<<"$changes"
+}
+
+redact_secret() {
+  local value=$1
+  if [ ${#value} -lt 10 ]; then printf '***\n'; else printf '%s…%s\n' "${value:0:4}" "${value: -4}"; fi
+}
+
+refresh_client_artifacts() {
+  validate_state "$STATE_FILE" || return 1
+  mkdir -p "$(dirname "$INFO_FILE")" "$(dirname "$SUB_FILE")"
+  local info_tmp sub_tmp
+  info_tmp=$(mktemp "$(dirname "$INFO_FILE")/.nodes.XXXXXX")
+  sub_tmp=$(mktemp "$(dirname "$SUB_FILE")/.subscription.XXXXXX")
+  if ! python3 - "$STATE_FILE" "$info_tmp" "$sub_tmp" <<'PY'
+import base64, ipaddress, json, sys, urllib.parse
+state_path, info_path, sub_path = sys.argv[1:]
+state=json.load(open(state_path, encoding="utf-8"))
+uris=[]
+rows=[]
+for line in state["lines"]:
+    password=urllib.parse.quote(line["password"], safe="-._~")
+    name=urllib.parse.quote(line["name"], safe="-._~")
+    sni=urllib.parse.quote(state["domain"], safe=".-_")
+    uri=f"anytls://{password}@{state['domain']}:{line['port']}/?sni={sni}#{name}"
+    uris.append(uri)
+    outbound=line["outbound"]
+    summary="DIRECT" if outbound["type"] == "direct" else f"SOCKS5 {outbound['server']}:{outbound['server_port']}"
+    rows.append(f"{line['name']} | {line['port']} | {summary}\n{uri}")
+open(info_path, "w", encoding="utf-8").write("\n\n".join(rows)+"\n")
+payload=("\n".join(uris)+"\n").encode()
+open(sub_path, "wb").write(base64.b64encode(payload))
+PY
+  then
+    rm -f "$info_tmp" "$sub_tmp"
+    return 1
+  fi
+  chmod 600 "$info_tmp" "$sub_tmp"
+  mv -f "$info_tmp" "$INFO_FILE"
+  mv -f "$sub_tmp" "$SUB_FILE"
+}
+
+list_lines() {
+  validate_state "$STATE_FILE" || return 1
+  python3 - "$STATE_FILE" <<'PY'
+import json, sys
+state=json.load(open(sys.argv[1], encoding="utf-8"))
+for line in state["lines"]:
+    secret=line["password"]
+    masked="***" if len(secret)<10 else f"{secret[:4]}…{secret[-4:]}"
+    outbound=line["outbound"]
+    summary="DIRECT" if outbound["type"]=="direct" else f"SOCKS5 {outbound['server']}:{outbound['server_port']}"
+    print(f"{line['id']}  {line['name']}  :{line['port']}  {summary}  {masked}")
+PY
+}
+
+ensure_qrencode() { command -v "$QRENCODE_BIN" >/dev/null 2>&1; }
+
+show_line_credentials() {
+  local line_id=$1 domain port password name uri
+  IFS=$'\t' read -r domain port password name < <(python3 - "$STATE_FILE" "$line_id" <<'PY'
+import json, sys
+state=json.load(open(sys.argv[1], encoding="utf-8"))
+for line in state["lines"]:
+    if line["id"] == sys.argv[2]:
+        print(state["domain"], line["port"], line["password"], line["name"], sep="\t")
+        raise SystemExit(0)
+raise SystemExit(1)
+PY
+) || return 1
+  [ -n "$domain" ] || return 1
+  uri=$(build_anytls_uri "$password" "$domain" "$port" "$domain" "$name")
+  printf '%s\n' "$uri"
+  ensure_qrencode && "$QRENCODE_BIN" -t ANSIUTF8 "$uri" || true
 }
 
 preflight_check() {

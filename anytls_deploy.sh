@@ -775,13 +775,252 @@ PY
   ensure_qrencode && "$QRENCODE_BIN" -t ANSIUTF8 "$uri" || true
 }
 
+generate_line_id() { python3 -c 'import secrets; print(secrets.token_hex(6))'; }
+
+port_in_use() {
+  local port=$1
+  if command -v "$SS_BIN" >/dev/null 2>&1 && [ -n "$("$SS_BIN" -H -ltn "sport = :$port" 2>/dev/null)" ]; then return 0; fi
+  [ -f "$STATE_FILE" ] && python3 - "$STATE_FILE" "$port" <<'PY'
+import json, sys
+port=int(sys.argv[2])
+raise SystemExit(0 if any(line["port"] == port for line in json.load(open(sys.argv[1]))["lines"]) else 1)
+PY
+}
+
+state_mutate() {
+  local input=$1 output=$2 operation=$3
+  shift 3
+  python3 - "$input" "$output" "$operation" "$@" <<'PY'
+import json, sys
+source, destination, operation, *args = sys.argv[1:]
+state=json.load(open(source, encoding="utf-8"))
+def find(line_id):
+    for line in state["lines"]:
+        if line["id"] == line_id: return line
+    raise SystemExit("线路不存在")
+if operation == "add-direct":
+    line_id, name, port, password = args
+    state["lines"].append({"id":line_id,"name":name,"port":int(port),"password":password,"outbound":{"type":"direct"}})
+elif operation == "add-socks":
+    line_id,name,port,password,server,server_port,username,socks_password=args
+    state["lines"].append({"id":line_id,"name":name,"port":int(port),"password":password,"outbound":{"type":"socks5","server":server,"server_port":int(server_port),"username":username,"password":socks_password}})
+elif operation == "name": find(args[0])["name"] = args[1]
+elif operation == "port": find(args[0])["port"] = int(args[1])
+elif operation == "password": find(args[0])["password"] = args[1]
+elif operation == "delete":
+    if len(state["lines"]) <= 1: raise SystemExit("不能删除最后一条线路，请使用卸载")
+    before=len(state["lines"])
+    state["lines"]=[line for line in state["lines"] if line["id"] != args[0]]
+    if len(state["lines"]) == before: raise SystemExit("线路不存在")
+else: raise SystemExit("未知状态操作")
+json.dump(state, open(destination, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+open(destination, "a", encoding="utf-8").write("\n")
+PY
+}
+
+mutate_state() {
+  local operation=$1
+  shift
+  local old candidate
+  old=$(mktemp)
+  candidate=$(mktemp "$(dirname "$STATE_FILE")/.state.mutation.XXXXXX")
+  cp "$STATE_FILE" "$old"
+  if ! state_mutate "$STATE_FILE" "$candidate" "$operation" "$@" || ! validate_state "$candidate"; then
+    rm -f "$old" "$candidate"
+    return 1
+  fi
+  if ! install_candidate_state "$candidate"; then
+    rm -f "$old" "$candidate"
+    return 1
+  fi
+  reconcile_firewall "$old" "$STATE_FILE"
+  refresh_client_artifacts
+  rm -f "$old" "$candidate"
+}
+
+add_direct_line() {
+  local name=$1 port=$2 password=${3:-}
+  validate_password "$name" && validate_port "$port" || return 1
+  port_in_use "$port" && { echo "端口已占用: $port" >&2; return 1; }
+  [ -n "$password" ] || password=$(generate_password)
+  validate_password "$password" || return 1
+  mutate_state add-direct "$(generate_line_id)" "$name" "$port" "$password"
+}
+
+add_socks_line() {
+  local name=$1 port=$2 password=$3 socks_url=$4
+  local server server_port username socks_password
+  validate_password "$name" && validate_port "$port" && validate_password "$password" || return 1
+  port_in_use "$port" && { echo "端口已占用: $port" >&2; return 1; }
+  IFS=$'\t' read -r server server_port username socks_password < <(parse_socks5_url "$socks_url") || return 1
+  [ -n "$server" ] || return 1
+  mutate_state add-socks "$(generate_line_id)" "$name" "$port" "$password" "$server" "$server_port" "$username" "$socks_password"
+}
+
+edit_line_name() { validate_password "$2" && mutate_state name "$1" "$2"; }
+
+edit_line_port() {
+  local line_id=$1 port=$2 current
+  validate_port "$port" || return 1
+  current=$(python3 -c 'import json,sys; print(next(x["port"] for x in json.load(open(sys.argv[1]))["lines"] if x["id"]==sys.argv[2]))' "$STATE_FILE" "$line_id") || return 1
+  if [ "$port" != "$current" ] && port_in_use "$port"; then echo "端口已占用: $port" >&2; return 1; fi
+  mutate_state port "$line_id" "$port"
+}
+
+rotate_line_password() { validate_password "$2" && mutate_state password "$1" "$2"; }
+delete_line() { mutate_state delete "$1"; }
+
+prompt_read() {
+  local variable=$1 prompt=$2 value
+  if ! IFS= read -r -p "$prompt" value; then echo "输入流已结束，操作取消" >&2; return 1; fi
+  printf -v "$variable" '%s' "$value"
+}
+
+menu_text() {
+  cat <<'EOF'
+1) 全新安装
+2) 添加 VPS 直连线路
+3) 添加 SOCKS5 中转线路
+4) 查看线路
+5) 修改线路
+6) 删除线路
+7) 查看状态
+8) 排错诊断
+9) 更新 sing-box
+10) 测试证书续期
+11) 卸载
+0) 退出
+EOF
+}
+
+install_fresh() {
+  local domain email name port kind socks_url password candidate line_id
+  prompt_read domain 'AnyTLS 域名: ' || return 0
+  prompt_read email 'ACME 邮箱: ' || return 0
+  prompt_read name '首条线路名称: ' || return 0
+  prompt_read port '监听端口 [443]: ' || return 0
+  port=${port:-443}
+  prompt_read kind '出口类型 direct/socks5 [direct]: ' || return 0
+  kind=${kind:-direct}
+  validate_domain "$domain" && validate_port "$port" && validate_password "$name" || return 1
+  preflight_check
+  install_dependencies
+  install_sing_box
+  install_acme_client
+  issue_certificate "$domain" "$email"
+  password=$(generate_password)
+  line_id=$(generate_line_id)
+  candidate=$(mktemp)
+  if [ "$kind" = socks5 ]; then
+    prompt_read socks_url 'SOCKS5 URL: ' || { rm -f "$candidate"; return 0; }
+    local server server_port username socks_password
+    IFS=$'\t' read -r server server_port username socks_password < <(parse_socks5_url "$socks_url") || { rm -f "$candidate"; return 1; }
+    python3 - "$candidate" "$domain" "$line_id" "$name" "$port" "$password" "$server" "$server_port" "$username" "$socks_password" <<'PY'
+import json,sys
+p,d,i,n,port,pw,server,sp,user,socks_pw=sys.argv[1:]
+json.dump({"schema_version":1,"domain":d,"lines":[{"id":i,"name":n,"port":int(port),"password":pw,"outbound":{"type":"socks5","server":server,"server_port":int(sp),"username":user,"password":socks_pw}}]},open(p,"w"),indent=2,ensure_ascii=False)
+PY
+  else
+    [ "$kind" = direct ] || { rm -f "$candidate"; return 1; }
+    python3 - "$candidate" "$domain" "$line_id" "$name" "$port" "$password" <<'PY'
+import json,sys
+p,d,i,n,port,pw=sys.argv[1:]
+json.dump({"schema_version":1,"domain":d,"lines":[{"id":i,"name":n,"port":int(port),"password":pw,"outbound":{"type":"direct"}}]},open(p,"w"),indent=2,ensure_ascii=False)
+PY
+  fi
+  install_candidate_state "$candidate"
+  rm -f "$candidate"
+  apply_firewall_port "$port"
+  refresh_client_artifacts
+  generate_acme_units
+  "$SYSTEMCTL_BIN" daemon-reload
+  "$SYSTEMCTL_BIN" enable --now anytls-relay-cert-renew.timer
+  show_line_credentials "$line_id"
+}
+
+main_menu_once() {
+  local choice=$1
+  case "$choice" in
+    1) install_fresh ;;
+    2) interactive_add_direct ;;
+    3) interactive_add_socks ;;
+    4) list_lines ;;
+    5) interactive_edit_line ;;
+    6) interactive_delete_line ;;
+    7) show_status ;;
+    8) run_diagnostics ;;
+    9) update_sing_box ;;
+    10) "$ACME_BIN" --cron --home "$ACME_HOME" --config-home "$ACME_HOME" --force ;;
+    11) uninstall_relay ;;
+    0) return 2 ;;
+    *) echo "请通过对应子菜单完成线路操作" ;;
+  esac
+}
+
+interactive_add_direct() {
+  local name port password
+  prompt_read name '线路名称: ' || return 0
+  prompt_read port '监听端口: ' || return 0
+  password=$(generate_password)
+  add_direct_line "$name" "$port" "$password"
+  echo "线路已添加；密码: $(redact_secret "$password")"
+}
+
+interactive_add_socks() {
+  local name port url password
+  prompt_read name '线路名称: ' || return 0
+  prompt_read port '监听端口: ' || return 0
+  prompt_read url 'SOCKS5 URL: ' || return 0
+  password=$(generate_password)
+  add_socks_line "$name" "$port" "$password" "$url"
+  echo "线路已添加；密码: $(redact_secret "$password")"
+}
+
+interactive_edit_line() {
+  local line_id field value
+  list_lines
+  prompt_read line_id '线路 ID: ' || return 0
+  prompt_read field '修改 name/port/password: ' || return 0
+  case "$field" in
+    name) prompt_read value '新名称: ' || return 0; edit_line_name "$line_id" "$value" ;;
+    port) prompt_read value '新端口: ' || return 0; edit_line_port "$line_id" "$value" ;;
+    password)
+      prompt_read value '新密码（留空自动生成）: ' || return 0
+      value=${value:-$(generate_password)}
+      rotate_line_password "$line_id" "$value"
+      ;;
+    *) echo "未知修改项" >&2; return 1 ;;
+  esac
+}
+
+interactive_delete_line() {
+  local line_id
+  list_lines
+  prompt_read line_id '删除线路 ID: ' || return 0
+  delete_line "$line_id"
+}
+
 preflight_check() {
   [ "${EUID:-$(id -u)}" -eq 0 ] || { echo "必须使用 root 运行" >&2; return 1; }
   command -v python3 >/dev/null || { echo "缺少 python3" >&2; return 1; }
   [ -d /run/systemd/system ] || { echo "需要 systemd" >&2; return 1; }
 }
 
-main_menu() { echo "AnyTLS Relay v$VERSION"; }
+main_menu() {
+  local choice rc
+  while true; do
+    echo "AnyTLS Relay v$VERSION"
+    menu_text
+    prompt_read choice '请选择: ' || return 0
+    if main_menu_once "$choice"; then
+      :
+    else
+      rc=$?
+      [ "$rc" -eq 2 ] && return 0
+      echo "操作失败" >&2
+    fi
+  done
+}
 
 if [ "${ANYTLS_RELAY_LIB_ONLY:-0}" != "1" ]; then
   preflight_check

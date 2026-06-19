@@ -14,6 +14,10 @@ BIN_DIR="${BIN_DIR:-/usr/local/bin}"
 FW_COMMENT="anytls-relay-managed"
 SING_BOX_BIN="${SING_BOX_BIN:-/usr/local/bin/sing-box}"
 SYSTEMCTL_BIN="${SYSTEMCTL_BIN:-systemctl}"
+SING_BOX_VERSION="1.13.13"
+SING_BOX_SHA_AMD64="bb99cabf47694625db421ee17898f36cdc1f9c2cb5decf65b12bac8d8437e842"
+SING_BOX_SHA_ARM64="d7fab87b921933eb281d8ee7bd5377cdd8228089f1f7c807c9363a6a2329286c"
+OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 
 validate_domain() {
   python3 - "$1" <<'PY'
@@ -282,6 +286,118 @@ install_candidate_state() {
     restore_backup "$backup"
     return 1
   fi
+}
+
+map_arch() {
+  case "$1" in
+    x86_64|amd64) echo amd64 ;;
+    aarch64|arm64) echo arm64 ;;
+    *) echo "不支持的架构: $1" >&2; return 1 ;;
+  esac
+}
+
+sing_box_archive_info() {
+  local arch=$1 archive expected
+  case "$arch" in
+    amd64) expected=$SING_BOX_SHA_AMD64 ;;
+    arm64) expected=$SING_BOX_SHA_ARM64 ;;
+    *) return 1 ;;
+  esac
+  archive="sing-box-${SING_BOX_VERSION}-linux-${arch}.tar.gz"
+  printf '%s\t%s\thttps://github.com/SagerNet/sing-box/releases/download/v%s/%s\n' \
+    "$archive" "$expected" "$SING_BOX_VERSION" "$archive"
+}
+
+verify_sha256() {
+  local file=$1 expected=$2 actual
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$file" | awk '{print $1}')
+  else
+    actual=$(shasum -a 256 "$file" | awk '{print $1}')
+  fi
+  [ "$actual" = "$expected" ]
+}
+
+detect_supported_os() {
+  [ -r "$OS_RELEASE_FILE" ] || return 1
+  local ID= VERSION_ID=
+  # shellcheck disable=SC1090
+  source "$OS_RELEASE_FILE"
+  case "$ID" in
+    debian) [[ "$VERSION_ID" =~ ^12([.]|$) ]] || return 1; echo apt ;;
+    ubuntu) [[ "$VERSION_ID" =~ ^(22[.]04|24[.]04) ]] || return 1; echo apt ;;
+    almalinux|rocky) [[ "$VERSION_ID" =~ ^9([.]|$) ]] || return 1; echo dnf ;;
+    *) return 1 ;;
+  esac
+}
+
+install_dependencies() {
+  local family
+  family=$(detect_supported_os) || { echo "不支持的 Linux 发行版" >&2; return 1; }
+  if [ "$family" = apt ]; then
+    local apt_get=${APT_GET_BIN:-apt-get}
+    "$apt_get" update
+    "$apt_get" install --no-install-recommends ca-certificates curl python3 openssl tar iproute2 socat qrencode
+  else
+    local dnf=${DNF_BIN:-dnf}
+    "$dnf" install -y ca-certificates curl python3 openssl tar iproute socat qrencode
+  fi
+}
+
+generate_systemd_unit() {
+  local destination=$1
+  mkdir -p "$(dirname "$destination")"
+  cat >"$destination" <<'UNIT'
+[Unit]
+Description=AnyTLS Relay (sing-box)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/sing-box run -c /etc/sing-box/config.json
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=1048576
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+install_sing_box_from_archive() {
+  local archive=$1 expected=$2 arch=$3
+  verify_sha256 "$archive" "$expected" || { echo "sing-box 校验和不匹配" >&2; return 1; }
+  local temporary binary
+  temporary=$(mktemp -d)
+  if ! tar -xzf "$archive" -C "$temporary"; then rm -rf "$temporary"; return 1; fi
+  binary=$(find "$temporary" -type f -path "*/sing-box-${SING_BOX_VERSION}-linux-${arch}/sing-box" -print -quit)
+  [ -n "$binary" ] || { rm -rf "$temporary"; return 1; }
+  chmod 0755 "$binary"
+  "$binary" version | grep -q "sing-box version $SING_BOX_VERSION" || { rm -rf "$temporary"; return 1; }
+  mkdir -p "$BIN_DIR"
+  install -m 0755 "$binary" "$BIN_DIR/sing-box"
+  rm -rf "$temporary"
+}
+
+install_sing_box() {
+  local arch archive expected url temporary
+  arch=$(map_arch "$(uname -m)") || return 1
+  IFS=$'\t' read -r archive expected url < <(sing_box_archive_info "$arch")
+  temporary=$(mktemp -d)
+  if ! curl -fL --retry 3 --connect-timeout 10 --max-time 300 -o "$temporary/$archive" "$url"; then
+    rm -rf "$temporary"
+    return 1
+  fi
+  install_sing_box_from_archive "$temporary/$archive" "$expected" "$arch" || { rm -rf "$temporary"; return 1; }
+  rm -rf "$temporary"
+  generate_systemd_unit "$SYSTEMD_DIR/sing-box.service"
+  "$SYSTEMCTL_BIN" daemon-reload
+  "$SYSTEMCTL_BIN" enable sing-box
 }
 
 preflight_check() {

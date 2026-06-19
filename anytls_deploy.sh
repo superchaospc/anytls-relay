@@ -31,6 +31,7 @@ FIREWALL_CMD_BIN="${FIREWALL_CMD_BIN:-firewall-cmd}"
 NFT_BIN="${NFT_BIN:-nft}"
 IPTABLES_BIN="${IPTABLES_BIN:-iptables}"
 QRENCODE_BIN="${QRENCODE_BIN:-qrencode}"
+JOURNALCTL_BIN="${JOURNALCTL_BIN:-journalctl}"
 
 validate_domain() {
   python3 - "$1" <<'PY'
@@ -998,6 +999,89 @@ interactive_delete_line() {
   list_lines
   prompt_read line_id '删除线路 ID: ' || return 0
   delete_line "$line_id"
+}
+
+service_journal_since() {
+  local since
+  since=$("$SYSTEMCTL_BIN" show sing-box -p ActiveEnterTimestamp --value 2>/dev/null || true)
+  [ -n "$since" ] && printf '%s\n' "$since" || printf '%s\n' '1 hour ago'
+}
+
+filter_recent_errors() {
+  grep -Eiv 'accepted (tcp|udp):' | grep -Ei '\[error\]|failed|rejected|refused|no route to host|deadline exceeded|i/o timeout|panic'
+}
+
+run_diagnostics() {
+  local errors=0 domain port since recent
+  echo '[1/8] sing-box'
+  "$SING_BOX_BIN" version || errors=$((errors + 1))
+  echo '[2/8] 配置'
+  "$SING_BOX_BIN" check -c "$CONFIG_FILE" >/dev/null && echo '配置有效' || errors=$((errors + 1))
+  echo '[3/8] 服务'
+  "$SYSTEMCTL_BIN" is-active --quiet sing-box && echo '服务运行中' || errors=$((errors + 1))
+  echo '[4/8] 监听端口'
+  while IFS= read -r port; do
+    if command -v "$SS_BIN" >/dev/null 2>&1; then
+      "$SS_BIN" -H -ltn "sport = :$port" | grep -q . && echo "端口 $port 已监听" || errors=$((errors + 1))
+    else
+      echo "端口 ${port}（当前环境无 ss，跳过监听检查）"
+    fi
+  done < <(python3 -c 'import json,sys; [print(x["port"]) for x in json.load(open(sys.argv[1]))["lines"]]' "$STATE_FILE")
+  echo '[5/8] 证书'
+  if openssl x509 -in "$TLS_DIR/fullchain.pem" -noout -subject -issuer -dates; then
+    openssl x509 -checkend 86400 -noout -in "$TLS_DIR/fullchain.pem" >/dev/null || errors=$((errors + 1))
+  else errors=$((errors + 1)); fi
+  echo '[6/8] 域名与防火墙'
+  domain=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["domain"])' "$STATE_FILE")
+  domain_points_here "$domain" && echo '域名解析匹配' || errors=$((errors + 1))
+  while IFS= read -r port; do firewall_port_is_open "$port" && echo "防火墙端口 $port 可用" || errors=$((errors + 1)); done \
+    < <(python3 -c 'import json,sys; [print(x["port"]) for x in json.load(open(sys.argv[1]))["lines"]]' "$STATE_FILE")
+  echo '[7/8] 系统资源'
+  df -h / | tail -1
+  if command -v free >/dev/null 2>&1; then free -h | head -2; else vm_stat 2>/dev/null | head -3 || true; fi
+  echo '[8/8] 最近错误日志'
+  since=$(service_journal_since)
+  recent=$("$JOURNALCTL_BIN" -u sing-box --since "$since" --no-pager 2>/dev/null | filter_recent_errors || true)
+  if [ -n "$recent" ]; then printf '%s\n' "$recent"; errors=$((errors + 1)); else echo '未发现错误'; fi
+  [ "$errors" -eq 0 ]
+}
+
+show_status() {
+  "$SYSTEMCTL_BIN" status sing-box --no-pager || true
+  list_lines
+  openssl x509 -in "$TLS_DIR/fullchain.pem" -noout -subject -issuer -enddate
+}
+
+update_sing_box() {
+  local backup
+  backup=$(mktemp)
+  [ -x "$SING_BOX_BIN" ] && cp "$SING_BOX_BIN" "$backup" || : >"$backup"
+  if ! install_sing_box || ! "$BIN_DIR/sing-box" check -c "$CONFIG_FILE" || ! "$SYSTEMCTL_BIN" restart sing-box; then
+    if [ -s "$backup" ]; then install -m 0755 "$backup" "$BIN_DIR/sing-box"; "$SYSTEMCTL_BIN" restart sing-box || true; fi
+    rm -f "$backup"
+    return 1
+  fi
+  rm -f "$backup"
+}
+
+uninstall_relay() {
+  local confirmation=${ANYTLS_UNINSTALL_CONFIRM:-}
+  if [ -z "$confirmation" ]; then prompt_read confirmation '输入 UNINSTALL 确认卸载: ' || return 0; fi
+  [ "$confirmation" = UNINSTALL ] || { echo '卸载已取消'; return 1; }
+  local ports=
+  if [ -f "$STATE_FILE" ]; then
+    ports=$(python3 -c 'import json,sys; [print(x["port"]) for x in json.load(open(sys.argv[1]))["lines"]]' "$STATE_FILE")
+  fi
+  "$SYSTEMCTL_BIN" disable --now anytls-relay-cert-renew.timer >/dev/null 2>&1 || true
+  "$SYSTEMCTL_BIN" disable --now sing-box >/dev/null 2>&1 || true
+  local port
+  while IFS= read -r port; do [ -z "$port" ] || revoke_firewall_port "$port" || true; done <<<"$ports"
+  rm -f "$STATE_FILE" "$CONFIG_FILE" "$FW_STATE_FILE" "$INFO_FILE" "$SUB_FILE"
+  rm -f "$SYSTEMD_DIR/sing-box.service" "$SYSTEMD_DIR/anytls-relay-cert-renew.service" "$SYSTEMD_DIR/anytls-relay-cert-renew.timer"
+  rm -f "$LIBEXEC_DIR/anytls-relay-cert-reload" "$BIN_DIR/sing-box"
+  rm -rf "$TLS_DIR" "$ACME_HOME" "$ACME_INSTALL_DIR" "$BACKUP_DIR"
+  "$SYSTEMCTL_BIN" daemon-reload >/dev/null 2>&1 || true
+  echo 'AnyTLS Relay 已卸载'
 }
 
 preflight_check() {

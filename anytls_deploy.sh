@@ -2,7 +2,7 @@
 set -euo pipefail
 umask 077
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 STATE_FILE="${STATE_FILE:-/etc/anytls-relay/state.json}"
 CONFIG_FILE="${CONFIG_FILE:-/etc/sing-box/config.json}"
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/anytls-relay}"
@@ -919,10 +919,10 @@ install_fresh() {
   kind=${kind:-direct}
   validate_domain "$domain" && validate_port "$port" && validate_password "$name" || return 1
   preflight_check
-  install_dependencies
-  install_sing_box
-  install_acme_client
-  issue_certificate "$domain" "$email"
+  install_dependencies || return 1
+  install_sing_box || return 1
+  install_acme_client || return 1
+  issue_certificate "$domain" "$email" || return 1
   password=$(generate_password)
   line_id=$(generate_line_id)
   candidate=$(mktemp)

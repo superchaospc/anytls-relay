@@ -60,10 +60,10 @@ chmod +x /root/anytls_deploy.sh
 /root/anytls_deploy.sh
 ```
 
-生产环境建议锁定到 v1.0.0：
+生产环境建议锁定到 v1.0.1：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/superchaospc/anytls-relay/v1.0.0/anytls_deploy.sh -o /root/anytls_deploy.sh
+curl -fsSL https://raw.githubusercontent.com/superchaospc/anytls-relay/v1.0.1/anytls_deploy.sh -o /root/anytls_deploy.sh
 chmod +x /root/anytls_deploy.sh
 /root/anytls_deploy.sh
 ```

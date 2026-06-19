@@ -63,5 +63,5 @@ menu=$(menu_text)
 assert_contains "$menu" '1) 全新安装' 'install menu'
 assert_contains "$menu" '11) 卸载' 'uninstall menu'
 interactive=$(main_menu <<<'0')
-assert_contains "$interactive" 'AnyTLS Relay v1.0.0' 'menu banner'
+assert_contains "$interactive" 'AnyTLS Relay v1.0.1' 'menu banner'
 assert_contains "$interactive" '1) 全新安装' 'interactive choices'

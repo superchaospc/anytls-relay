@@ -500,8 +500,14 @@ new_cert='$TLS_DIR/.fullchain.pem.new'
 new_key='$TLS_DIR/.private.key.new'
 cert='$TLS_DIR/fullchain.pem'
 key='$TLS_DIR/private.key'
+backup_dir=
+had_cert=0
+had_key=0
 if [ -f "\$new_cert" ] && [ -f "\$new_key" ]; then
   openssl x509 -checkend 86400 -noout -in "\$new_cert"
+  backup_dir=\$(mktemp -d)
+  if [ -f "\$cert" ]; then cp -p "\$cert" "\$backup_dir/fullchain.pem"; had_cert=1; fi
+  if [ -f "\$key" ]; then cp -p "\$key" "\$backup_dir/private.key"; had_key=1; fi
   chmod 600 "\$new_cert" "\$new_key"
   mv -f "\$new_key" "\$key"
   mv -f "\$new_cert" "\$cert"
@@ -509,9 +515,17 @@ fi
 openssl x509 -checkend 86400 -noout -in "\$cert"
 chmod 600 "\$cert" "\$key"
 if [ -f '$CONFIG_FILE' ] && [ -x '$SING_BOX_BIN' ]; then
-  '$SING_BOX_BIN' check -c '$CONFIG_FILE'
-  '$SYSTEMCTL_BIN' try-restart sing-box
+  if ! '$SING_BOX_BIN' check -c '$CONFIG_FILE' || ! '$SYSTEMCTL_BIN' try-restart sing-box; then
+    if [ -n "\$backup_dir" ]; then
+      if [ "\$had_cert" = 1 ]; then mv -f "\$backup_dir/fullchain.pem" "\$cert"; else rm -f "\$cert"; fi
+      if [ "\$had_key" = 1 ]; then mv -f "\$backup_dir/private.key" "\$key"; else rm -f "\$key"; fi
+      '$SYSTEMCTL_BIN' try-restart sing-box >/dev/null 2>&1 || true
+    fi
+    if [ -n "\$backup_dir" ]; then rm -rf "\$backup_dir"; fi
+    exit 1
+  fi
 fi
+if [ -n "\$backup_dir" ]; then rm -rf "\$backup_dir"; fi
 EOF
   chmod 0755 "$LIBEXEC_DIR/anytls-relay-cert-reload"
 }

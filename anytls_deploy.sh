@@ -18,6 +18,13 @@ SING_BOX_VERSION="1.13.13"
 SING_BOX_SHA_AMD64="bb99cabf47694625db421ee17898f36cdc1f9c2cb5decf65b12bac8d8437e842"
 SING_BOX_SHA_ARM64="d7fab87b921933eb281d8ee7bd5377cdd8228089f1f7c807c9363a6a2329286c"
 OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
+SS_BIN="${SS_BIN:-ss}"
+ACME_VERSION="3.1.3"
+ACME_SHA256="efd12b265252f8875269960b6b31830731ccce2b3e6ff8e7ecfbee21fde35ab4"
+ACME_INSTALL_DIR="${ACME_INSTALL_DIR:-/opt/anytls-relay/acme.sh}"
+ACME_HOME="${ACME_HOME:-/etc/anytls-relay/acme}"
+ACME_BIN="${ACME_BIN:-$ACME_INSTALL_DIR/acme.sh}"
+LIBEXEC_DIR="${LIBEXEC_DIR:-/usr/local/libexec}"
 
 validate_domain() {
   python3 - "$1" <<'PY'
@@ -398,6 +405,165 @@ install_sing_box() {
   generate_systemd_unit "$SYSTEMD_DIR/sing-box.service"
   "$SYSTEMCTL_BIN" daemon-reload
   "$SYSTEMCTL_BIN" enable sing-box
+}
+
+port_80_available() {
+  [ -z "$("$SS_BIN" -H -ltn 'sport = :80' 2>/dev/null)" ]
+}
+
+resolved_ips() {
+  local domain=$1
+  { getent ahostsv4 "$domain" 2>/dev/null || true; getent ahostsv6 "$domain" 2>/dev/null || true; } \
+    | awk '{print $1}' | sort -u
+}
+
+public_ips() {
+  local value
+  value=$(curl -fsS4 --connect-timeout 5 --max-time 10 https://api.ipify.org 2>/dev/null || true)
+  [ -z "$value" ] || printf '%s\n' "$value"
+  value=$(curl -fsS6 --connect-timeout 5 --max-time 10 https://api64.ipify.org 2>/dev/null || true)
+  [ -z "$value" ] || printf '%s\n' "$value"
+}
+
+domain_points_here() {
+  local domain=$1 resolved public address
+  resolved=$(resolved_ips "$domain")
+  public=$(public_ips)
+  [ -n "$resolved" ] && [ -n "$public" ] || return 1
+  while IFS= read -r address; do
+    grep -Fxq "$address" <<<"$public" && return 0
+  done <<<"$resolved"
+  return 1
+}
+
+install_acme_from_archive() {
+  local archive=$1 expected=${2:-$ACME_SHA256}
+  verify_sha256 "$archive" "$expected" || { echo "acme.sh 校验和不匹配" >&2; return 1; }
+  local temporary source_dir
+  temporary=$(mktemp -d)
+  if ! tar -xzf "$archive" -C "$temporary"; then rm -rf "$temporary"; return 1; fi
+  source_dir="$temporary/acme.sh-$ACME_VERSION"
+  [ -x "$source_dir/acme.sh" ] || { rm -rf "$temporary"; return 1; }
+  mkdir -p "$(dirname "$ACME_INSTALL_DIR")"
+  rm -rf "$ACME_INSTALL_DIR.new"
+  cp -R "$source_dir" "$ACME_INSTALL_DIR.new"
+  rm -rf "$ACME_INSTALL_DIR"
+  mv "$ACME_INSTALL_DIR.new" "$ACME_INSTALL_DIR"
+  chmod 0755 "$ACME_INSTALL_DIR/acme.sh"
+  rm -rf "$temporary"
+}
+
+install_acme_client() {
+  local temporary archive
+  temporary=$(mktemp -d)
+  archive="$temporary/acme.sh-$ACME_VERSION.tar.gz"
+  if ! curl -fL --retry 3 --connect-timeout 10 --max-time 120 \
+    -o "$archive" "https://github.com/acmesh-official/acme.sh/archive/refs/tags/$ACME_VERSION.tar.gz"; then
+    rm -rf "$temporary"
+    return 1
+  fi
+  install_acme_from_archive "$archive" "$ACME_SHA256"
+  local rc=$?
+  rm -rf "$temporary"
+  return "$rc"
+}
+
+open_http01_firewall() {
+  HTTP01_FIREWALL_ADDED=0
+  if declare -F firewall_port_is_open >/dev/null && firewall_port_is_open 80; then return 0; fi
+  if declare -F apply_firewall_port >/dev/null; then
+    apply_firewall_port 80 || return 1
+    HTTP01_FIREWALL_ADDED=1
+  fi
+}
+
+close_http01_firewall() {
+  if [ "${HTTP01_FIREWALL_ADDED:-0}" = 1 ] && declare -F revoke_firewall_port >/dev/null; then
+    revoke_firewall_port 80
+  fi
+  HTTP01_FIREWALL_ADDED=0
+}
+
+generate_cert_reload_helper() {
+  mkdir -p "$LIBEXEC_DIR"
+  cat >"$LIBEXEC_DIR/anytls-relay-cert-reload" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+new_cert='$TLS_DIR/.fullchain.pem.new'
+new_key='$TLS_DIR/.private.key.new'
+cert='$TLS_DIR/fullchain.pem'
+key='$TLS_DIR/private.key'
+if [ -f "\$new_cert" ] && [ -f "\$new_key" ]; then
+  openssl x509 -checkend 86400 -noout -in "\$new_cert"
+  chmod 600 "\$new_cert" "\$new_key"
+  mv -f "\$new_key" "\$key"
+  mv -f "\$new_cert" "\$cert"
+fi
+openssl x509 -checkend 86400 -noout -in "\$cert"
+chmod 600 "\$cert" "\$key"
+if [ -f '$CONFIG_FILE' ] && [ -x '$SING_BOX_BIN' ]; then
+  '$SING_BOX_BIN' check -c '$CONFIG_FILE'
+  '$SYSTEMCTL_BIN' try-restart sing-box
+fi
+EOF
+  chmod 0755 "$LIBEXEC_DIR/anytls-relay-cert-reload"
+}
+
+issue_certificate() {
+  local domain=$1 email=$2
+  validate_domain "$domain" || { echo "域名格式无效" >&2; return 1; }
+  [[ "$email" =~ ^[^[:space:]@]+@[^[:space:]@]+[.][^[:space:]@]+$ ]] || { echo "邮箱格式无效" >&2; return 1; }
+  domain_points_here "$domain" || { echo "域名尚未解析到本机" >&2; return 1; }
+  port_80_available || { echo "TCP 80 已被占用，HTTP-01 无法启动" >&2; return 1; }
+  mkdir -p "$ACME_HOME" "$TLS_DIR"
+  generate_cert_reload_helper
+  open_http01_firewall || return 1
+  local new_key="$TLS_DIR/.private.key.new" new_cert="$TLS_DIR/.fullchain.pem.new"
+  rm -f "$new_key" "$new_cert"
+  if ! "$ACME_BIN" --register-account --home "$ACME_HOME" --config-home "$ACME_HOME" \
+      --accountemail "$email" --server letsencrypt ||
+     ! "$ACME_BIN" --issue --standalone --domain "$domain" --keylength ec-256 --server letsencrypt ||
+     ! "$ACME_BIN" --install-cert --domain "$domain" --ecc --key-file "$new_key" \
+      --fullchain-file "$new_cert" --reloadcmd "$LIBEXEC_DIR/anytls-relay-cert-reload"; then
+    rm -f "$new_key" "$new_cert"
+    close_http01_firewall
+    return 1
+  fi
+  if [ -f "$new_cert" ] && [ -f "$new_key" ]; then
+    if ! "$LIBEXEC_DIR/anytls-relay-cert-reload" >/dev/null 2>&1; then
+      rm -f "$new_key" "$new_cert"
+      close_http01_firewall
+      return 1
+    fi
+  elif ! openssl x509 -checkend 86400 -noout -in "$TLS_DIR/fullchain.pem" >/dev/null 2>&1; then
+    close_http01_firewall
+    return 1
+  fi
+  close_http01_firewall
+}
+
+generate_acme_units() {
+  mkdir -p "$SYSTEMD_DIR"
+  cat >"$SYSTEMD_DIR/anytls-relay-cert-renew.service" <<EOF
+[Unit]
+Description=Renew AnyTLS Relay certificate
+
+[Service]
+Type=oneshot
+ExecStart=$ACME_BIN --cron --home $ACME_HOME --config-home $ACME_HOME
+EOF
+  cat >"$SYSTEMD_DIR/anytls-relay-cert-renew.timer" <<'EOF'
+[Unit]
+Description=Daily AnyTLS Relay certificate renewal
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
 }
 
 preflight_check() {

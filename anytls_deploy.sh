@@ -13,6 +13,7 @@ SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 BIN_DIR="${BIN_DIR:-/usr/local/bin}"
 FW_COMMENT="anytls-relay-managed"
 SING_BOX_BIN="${SING_BOX_BIN:-/usr/local/bin/sing-box}"
+SYSTEMCTL_BIN="${SYSTEMCTL_BIN:-systemctl}"
 
 validate_domain() {
   python3 - "$1" <<'PY'
@@ -203,6 +204,85 @@ PY
 
 validate_state() { _state_python validate "$1"; }
 render_config() { _state_python render "$1" "$2"; }
+
+atomic_install_file() {
+  local source=$1 destination=$2
+  local directory temporary
+  directory=$(dirname "$destination")
+  mkdir -p "$directory"
+  temporary=$(mktemp "$directory/.anytls-relay.XXXXXX")
+  if ! cp "$source" "$temporary" || ! chmod 600 "$temporary" || ! mv -f "$temporary" "$destination"; then
+    rm -f "$temporary"
+    return 1
+  fi
+}
+
+prune_config_backups() {
+  [ -d "$BACKUP_DIR" ] || return 0
+  local -a backups
+  while IFS= read -r path; do backups+=("$path"); done < <(find "$BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d -print | sort -r)
+  local index
+  for ((index=5; index<${#backups[@]}; index++)); do
+    rm -rf "${backups[$index]}"
+  done
+}
+
+backup_active_files() {
+  mkdir -p "$BACKUP_DIR"
+  local backup
+  backup=$(mktemp -d "$BACKUP_DIR/$(date +%Y%m%d%H%M%S).XXXXXX")
+  if [ -f "$STATE_FILE" ]; then cp -p "$STATE_FILE" "$backup/state.json"; else : >"$backup/state.absent"; fi
+  if [ -f "$CONFIG_FILE" ]; then cp -p "$CONFIG_FILE" "$backup/config.json"; else : >"$backup/config.absent"; fi
+  prune_config_backups
+  printf '%s\n' "$backup"
+}
+
+restore_backup() {
+  local backup=$1
+  if [ -f "$backup/state.absent" ]; then rm -f "$STATE_FILE"; else atomic_install_file "$backup/state.json" "$STATE_FILE"; fi
+  if [ -f "$backup/config.absent" ]; then rm -f "$CONFIG_FILE"; else atomic_install_file "$backup/config.json" "$CONFIG_FILE"; fi
+  "$SYSTEMCTL_BIN" restart sing-box >/dev/null 2>&1 || true
+}
+
+restart_and_healthcheck() {
+  "$SYSTEMCTL_BIN" restart sing-box || return 1
+  "$SYSTEMCTL_BIN" is-active --quiet sing-box || return 1
+  if [ "${ANYTLS_SKIP_LISTEN_CHECK:-0}" != "1" ]; then
+    local port
+    while IFS= read -r port; do
+      ss -H -ltn "sport = :$port" | grep -q . || return 1
+    done < <(python3 - "$STATE_FILE" <<'PY'
+import json, sys
+for line in json.load(open(sys.argv[1], encoding="utf-8"))["lines"]:
+    print(line["port"])
+PY
+)
+  fi
+}
+
+install_candidate_state() {
+  local candidate=$1
+  validate_state "$candidate" || return 1
+  mkdir -p "$(dirname "$STATE_FILE")" "$(dirname "$CONFIG_FILE")"
+  local candidate_config
+  candidate_config=$(mktemp "$(dirname "$CONFIG_FILE")/.config.candidate.XXXXXX")
+  if ! render_config "$candidate" "$candidate_config" || ! "$SING_BOX_BIN" check -c "$candidate_config"; then
+    rm -f "$candidate_config"
+    return 1
+  fi
+  local backup
+  backup=$(backup_active_files) || { rm -f "$candidate_config"; return 1; }
+  if ! atomic_install_file "$candidate" "$STATE_FILE" || ! atomic_install_file "$candidate_config" "$CONFIG_FILE"; then
+    rm -f "$candidate_config"
+    restore_backup "$backup"
+    return 1
+  fi
+  rm -f "$candidate_config"
+  if ! restart_and_healthcheck; then
+    restore_backup "$backup"
+    return 1
+  fi
+}
 
 preflight_check() {
   [ "${EUID:-$(id -u)}" -eq 0 ] || { echo "必须使用 root 运行" >&2; return 1; }

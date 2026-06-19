@@ -25,6 +25,11 @@ ACME_INSTALL_DIR="${ACME_INSTALL_DIR:-/opt/anytls-relay/acme.sh}"
 ACME_HOME="${ACME_HOME:-/etc/anytls-relay/acme}"
 ACME_BIN="${ACME_BIN:-$ACME_INSTALL_DIR/acme.sh}"
 LIBEXEC_DIR="${LIBEXEC_DIR:-/usr/local/libexec}"
+FW_STATE_FILE="${FW_STATE_FILE:-/etc/anytls-relay/firewall.tsv}"
+UFW_BIN="${UFW_BIN:-ufw}"
+FIREWALL_CMD_BIN="${FIREWALL_CMD_BIN:-firewall-cmd}"
+NFT_BIN="${NFT_BIN:-nft}"
+IPTABLES_BIN="${IPTABLES_BIN:-iptables}"
 
 validate_domain() {
   python3 - "$1" <<'PY'
@@ -564,6 +569,136 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 EOF
+}
+
+detect_firewall_backend() {
+  if command -v "$UFW_BIN" >/dev/null 2>&1 && "$UFW_BIN" status 2>/dev/null | head -1 | grep -qi active; then echo ufw; return; fi
+  if command -v "$FIREWALL_CMD_BIN" >/dev/null 2>&1 && "$FIREWALL_CMD_BIN" --state >/dev/null 2>&1; then echo firewalld; return; fi
+  if command -v "$NFT_BIN" >/dev/null 2>&1 && "$NFT_BIN" -j list ruleset >/dev/null 2>&1; then echo nftables; return; fi
+  if command -v "$IPTABLES_BIN" >/dev/null 2>&1; then echo iptables; return; fi
+  echo none
+}
+
+managed_firewall_port() {
+  local backend=$1 port=$2
+  [ -f "$FW_STATE_FILE" ] && awk -F '\t' -v b="$backend" -v p="$port" '$1==b && $2==p {found=1} END {exit !found}' "$FW_STATE_FILE"
+}
+
+record_firewall_port() {
+  local backend=$1 port=$2
+  managed_firewall_port "$backend" "$port" && return 0
+  mkdir -p "$(dirname "$FW_STATE_FILE")"
+  printf '%s\t%s\n' "$backend" "$port" >>"$FW_STATE_FILE"
+  chmod 600 "$FW_STATE_FILE"
+}
+
+forget_firewall_port() {
+  local backend=$1 port=$2 temporary
+  [ -f "$FW_STATE_FILE" ] || return 0
+  temporary=$(mktemp "$(dirname "$FW_STATE_FILE")/.firewall.XXXXXX")
+  awk -F '\t' -v b="$backend" -v p="$port" '!( $1==b && $2==p )' "$FW_STATE_FILE" >"$temporary"
+  chmod 600 "$temporary"
+  mv -f "$temporary" "$FW_STATE_FILE"
+}
+
+nft_input_chain() {
+  "$NFT_BIN" -j list ruleset | python3 -c '
+import json, sys
+data=json.load(sys.stdin)
+for item in data.get("nftables", []):
+    chain=item.get("chain", {})
+    if chain.get("hook") == "input":
+        print(chain.get("family"), chain.get("table"), chain.get("name"), chain.get("policy", "accept"), sep="\t")
+        raise SystemExit(0)
+raise SystemExit(1)
+'
+}
+
+firewall_port_is_open() {
+  local port=$1 backend=${FIREWALL_BACKEND:-$(detect_firewall_backend)}
+  case "$backend" in
+    none) return 0 ;;
+    ufw) "$UFW_BIN" status | grep -E "^[[:space:]]*$port/tcp[[:space:]]+ALLOW" >/dev/null ;;
+    firewalld) "$FIREWALL_CMD_BIN" --query-port="$port/tcp" >/dev/null ;;
+    iptables) "$IPTABLES_BIN" -C INPUT -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1 ;;
+    nftables)
+      local family table chain policy
+      IFS=$'\t' read -r family table chain policy < <(nft_input_chain) || return 1
+      [ "$policy" = accept ] || managed_firewall_port nftables "$port"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+apply_firewall_port() {
+  local port=$1 backend=${FIREWALL_BACKEND:-$(detect_firewall_backend)}
+  validate_port "$port" || return 1
+  firewall_port_is_open "$port" && return 0
+  case "$backend" in
+    none) return 0 ;;
+    ufw) "$UFW_BIN" allow "$port/tcp" comment "$FW_COMMENT" ;;
+    firewalld)
+      "$FIREWALL_CMD_BIN" --add-port="$port/tcp"
+      "$FIREWALL_CMD_BIN" --runtime-to-permanent
+      ;;
+    iptables)
+      "$IPTABLES_BIN" -I INPUT -p tcp --dport "$port" -m comment --comment "$FW_COMMENT" -j ACCEPT
+      command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
+      ;;
+    nftables)
+      local family table chain policy
+      IFS=$'\t' read -r family table chain policy < <(nft_input_chain) || return 1
+      [ "$policy" = accept ] && return 0
+      "$NFT_BIN" add rule "$family" "$table" "$chain" tcp dport "$port" accept comment "$FW_COMMENT"
+      ;;
+    *) return 1 ;;
+  esac
+  record_firewall_port "$backend" "$port"
+}
+
+revoke_firewall_port() {
+  local port=$1 backend=${FIREWALL_BACKEND:-$(detect_firewall_backend)}
+  managed_firewall_port "$backend" "$port" || return 0
+  case "$backend" in
+    ufw) "$UFW_BIN" --force delete allow "$port/tcp" ;;
+    firewalld)
+      "$FIREWALL_CMD_BIN" --remove-port="$port/tcp"
+      "$FIREWALL_CMD_BIN" --runtime-to-permanent
+      ;;
+    iptables)
+      "$IPTABLES_BIN" -D INPUT -p tcp --dport "$port" -m comment --comment "$FW_COMMENT" -j ACCEPT
+      command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
+      ;;
+    nftables)
+      local family table chain policy handles handle
+      IFS=$'\t' read -r family table chain policy < <(nft_input_chain) || return 1
+      handles=$("$NFT_BIN" -a list chain "$family" "$table" "$chain" | awk -v p="$port" -v c="$FW_COMMENT" '$0 ~ "tcp dport "p && $0 ~ c {for(i=1;i<=NF;i++) if($i=="handle") print $(i+1)}')
+      while IFS= read -r handle; do [ -z "$handle" ] || "$NFT_BIN" delete rule "$family" "$table" "$chain" handle "$handle"; done <<<"$handles"
+      ;;
+    none) ;;
+    *) return 1 ;;
+  esac
+  forget_firewall_port "$backend" "$port"
+}
+
+reconcile_firewall() {
+  local old_state=$1 new_state=$2 operation port changes
+  changes=$(python3 - "$old_state" "$new_state" <<'PY'
+import json, os, sys
+def ports(path):
+    if not path or not os.path.exists(path): return set()
+    return {line["port"] for line in json.load(open(path, encoding="utf-8"))["lines"]}
+old, new = ports(sys.argv[1]), ports(sys.argv[2])
+for port in sorted(new-old): print("add", port, sep="\t")
+for port in sorted(old-new): print("del", port, sep="\t")
+PY
+) || return 1
+  while IFS=$'\t' read -r operation port; do
+    case "$operation" in
+      add) apply_firewall_port "$port" ;;
+      del) revoke_firewall_port "$port" ;;
+    esac
+  done <<<"$changes"
 }
 
 preflight_check() {

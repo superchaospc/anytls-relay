@@ -1,0 +1,22 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends shellcheck qrencode openssl curl python3
+      - name: Run offline suite
+        run: bash run_all_tests.sh
+      - name: Run AnyTLS data-path smoke test
+        env:
+          RUN_INTEGRATION: "1"
+        run: bash tests/integration_smoke.sh

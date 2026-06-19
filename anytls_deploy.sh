@@ -66,6 +66,25 @@ print("\t".join(values))
 PY
 }
 
+build_anytls_uri() {
+  python3 - "$1" "$2" "$3" "$4" "$5" <<'PY'
+import ipaddress
+import sys
+import urllib.parse
+
+password, host, port, sni, name = sys.argv[1:]
+try:
+    address = ipaddress.ip_address(host)
+    rendered_host = f"[{host}]" if address.version == 6 else host
+except ValueError:
+    rendered_host = host
+auth = urllib.parse.quote(password, safe="-._~")
+query_sni = urllib.parse.quote(sni, safe=".-_")
+fragment = urllib.parse.quote(name, safe="-._~")
+print(f"anytls://{auth}@{rendered_host}:{port}/?sni={query_sni}#{fragment}")
+PY
+}
+
 preflight_check() {
   [ "${EUID:-$(id -u)}" -eq 0 ] || { echo "必须使用 root 运行" >&2; return 1; }
   command -v python3 >/dev/null || { echo "缺少 python3" >&2; return 1; }
